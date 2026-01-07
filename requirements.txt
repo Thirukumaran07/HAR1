@@ -1,0 +1,8 @@
+opencv-python
+mediapipe
+numpy<2.0.0
+torch
+matplotlib
+scikit-learn
+ultralytics
+lapx
