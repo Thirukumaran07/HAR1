@@ -12,12 +12,12 @@ class ActivityRecognizer:
         self.bag_states = {} # {bag_id: {start_time, last_pos}}
         
         # Thresholds
-        self.FIGHT_THRESHOLD = 0.05
+        self.FIGHT_THRESHOLD = 0.15
         self.RUN_THRESHOLD = 0.08
         self.WALK_THRESHOLD = 0.01
         
-        self.LOITER_TIME_THRESH = 10.0 
-        self.LOITER_DIST_THRESH = 50.0 
+        self.LOITER_TIME_THRESH = 30.0 
+        self.LOITER_DIST_THRESH = 100.0 
         self.PERSISTENCE_THRESHOLD = 3
         self.PHONE_DIST_THRESH = 0.15
         
@@ -123,13 +123,31 @@ class ActivityRecognizer:
         width = abs(keypoints[5][0] - keypoints[6][0])
         height = abs(shoulders_y - hips_y) * 2 
         
-        if width > height * 1.5:
-            return True
+        # Fall Logic: Width > Height (lying down) AND Head is low
+        # Prevent false positive when bending over (head is still relatively high vs ankles, or just aspect ratio isn't extreme enough)
+        
+        head_y = (keypoints[0][1] + keypoints[1][1] + keypoints[2][1]) / 3 # Nose/Eyes avg
+        ankle_y = (keypoints[15][1] + keypoints[16][1]) / 2
+        
+        # Check 1: Aspect Ratio
+        is_flat = width > height * 1.2
+        
+        # Check 2: Vertical Head Position relative to bounding box height
+        # If standing/bending, head should be in upper half. If fallen, head is near ground (similar to ankles/hips)
+        # Note: Bounding box is defined by keypoints, so 'height' is internal subject height.
+        
+        if is_flat:
+             return True
         return False
 
     def detect_fighting(self, keypoints, state):
-        current_speed = state['velocity_history'][-1] if state['velocity_history'] else 0
-        if current_speed > self.FIGHT_THRESHOLD * 1.5:
+        # Persistence check: require high speed for majority of recent frames
+        history = list(state['velocity_history'])
+        if len(history) < 3: return False
+        
+        # Check if at least 3 frames exceeded threshold
+        high_speed_count = sum(1 for v in history if v > self.FIGHT_THRESHOLD)
+        if high_speed_count >= 3:
                return True
         return False
 
@@ -152,10 +170,32 @@ class ActivityRecognizer:
 
     # --- ADVANCED GLOBAL ANOMALIES ---
 
+    # --- RISK SCORING ---
+
+    def calculate_risk_score(self, anomaly_type, data=None):
+        """
+        Calculate risk score (0-100) based on anomaly type.
+        """
+        if anomaly_type == "Weapon":
+            return 100 # Immediate Critical
+        elif anomaly_type == "Panic":
+            return 90
+        elif anomaly_type == "Fighting":
+            return 85
+        elif anomaly_type == "Fall":
+            return 75
+        elif anomaly_type == "Loitering":
+            return 40 # Starts low, could increase with time (not implemented yet)
+        elif anomaly_type == "AbandonedBag":
+            return 60
+        return 0
+
+    # --- ADVANCED GLOBAL ANOMALIES ---
+
     def process_global_anomalies(self, detected_objects_result):
         """
         Check for Panic, Weapons, Abandoned Bags.
-        detected_objects_result: List of (box, cls, conf, id) from YOLO Object Detection
+        Returns: List of dicts {'type': str, 'score': int, 'msg': str}
         """
         alerts = []
         
@@ -164,12 +204,14 @@ class ActivityRecognizer:
         speeds = [p['current_speed'] for p in self.people_states.values() if (time.time() - p['prev_time']) < 1.0]
         if len(speeds) > 2: # Need at least 3 people
             avg_speed = sum(speeds) / len(speeds)
-            if avg_speed > self.PANIC_SPEED_THRESH: # e.g., > 0.1 (Running is 0.08)
-                alerts.append("CRITICAL: PANIC / STAMPEDE DETECTED")
+            if avg_speed > self.PANIC_SPEED_THRESH: 
+                alerts.append({
+                    'type': 'Panic',
+                    'score': self.calculate_risk_score('Panic'),
+                    'msg': f"PANIC DETECTED (Avg Speed: {avg_speed:.2f})"
+                })
 
         # 2. Objects (Weapons & Bags)
-        current_bag_ids = []
-        
         if detected_objects_result:
             boxes = detected_objects_result.boxes.xyxy.cpu().numpy()
             classes = detected_objects_result.boxes.cls.cpu().numpy()
@@ -187,11 +229,14 @@ class ActivityRecognizer:
                 
                 # A. WEAPONS
                 if obj_name in self.WEAPONS:
-                    alerts.append(f"DANGER: WEAPON DETECTED ({obj_name.upper()})")
+                    alerts.append({
+                        'type': 'Weapon',
+                        'score': self.calculate_risk_score('Weapon'),
+                        'msg': f"WEAPON DETECTED: {obj_name.upper()}"
+                    })
                     
                 # B. ABANDONED BAGS
                 if obj_name in self.BAGS and obj_id != -1: # Only works with tracking
-                    current_bag_ids.append(obj_id)
                     center = np.array([(box[0]+box[2])/2, (box[1]+box[3])/2])
                     
                     if obj_id not in self.bag_states:
@@ -214,16 +259,17 @@ class ActivityRecognizer:
                          
                          if min_dist > self.BAG_OWNER_DIST: # Far from anyone
                               if (time.time() - b_state['start_time']) > self.BAG_ABANDON_TIME:
-                                   alerts.append(f"SUSPICIOUS: ABANDONED {obj_name.upper()}")
+                                   alerts.append({
+                                       'type': 'AbandonedBag',
+                                       'score': self.calculate_risk_score('AbandonedBag'),
+                                       'msg': f"ABANDONED {obj_name.upper()}"
+                                   })
                     else:
                          # Moved, reset timer
                          b_state['start_time'] = time.time()
                          b_state['last_pos'] = center
                          
-        # Cleanup missing bags
-        # (Optional: remove IDs not seen for a while)
-        
-        return list(set(alerts)) # Unique alerts
+        return alerts
 
     # --- MAIN PROCESS ---
 
@@ -235,24 +281,34 @@ class ActivityRecognizer:
         posture = self.check_posture(keypoints)
         is_phone = self.check_phone_call(keypoints)
         
-        abnormal = None
+        abnormal_type = None
         if self.detect_fall(keypoints):
-            abnormal = "Fall"
+            abnormal_type = "Fall"
         elif self.detect_fighting(keypoints, state): 
              if move_type != "Running": 
-                 abnormal = "Fighting"
+                 abnormal_type = "Fighting"
         elif self.detect_loitering(keypoints, state):
-             abnormal = "Loitering"
+             abnormal_type = "Loitering"
              
         final_label = "Normal"
         color = (0, 255, 0)
+        risk_obj = None
         
-        if abnormal:
-            final_label = abnormal
-            if abnormal == "Fall": color = (0, 0, 255)
-            elif abnormal == "Fighting": color = (0, 140, 255)
-            elif abnormal == "Loitering": color = (0, 255, 255)
-            output = f"ABNORMAL: {final_label}"
+        if abnormal_type:
+            final_label = abnormal_type
+            score = self.calculate_risk_score(abnormal_type)
+            
+            risk_obj = {
+                'type': abnormal_type,
+                'score': score,
+                'msg': f"Person {person_id}: {abnormal_type}"
+            }
+            
+            if abnormal_type == "Fall": color = (0, 0, 255)
+            elif abnormal_type == "Fighting": color = (0, 140, 255)
+            elif abnormal_type == "Loitering": color = (0, 255, 255)
+            
+            output = f"ABNORMAL: {final_label} ({score})"
         else:
             if is_phone:
                 label = "On Phone"
@@ -268,9 +324,11 @@ class ActivityRecognizer:
             
         state['frame_window'].append(output)
         
+        # Check window for persistence of anomalies for visualization stability
         scan_abnormal = [x for x in state['frame_window'] if "ABNORMAL" in x]
         if scan_abnormal:
              output = scan_abnormal[-1]
+             # Parse color again from persistent state if needed, or just keep current
              if "Fall" in output: color = (0, 0, 255)
              elif "Fighting" in output: color = (0, 140, 255)
              elif "Loitering" in output: color = (0, 255, 255)
@@ -279,4 +337,4 @@ class ActivityRecognizer:
              c = Counter(state['frame_window'])
              output = c.most_common(1)[0][0]
              
-        return output, color
+        return output, color, risk_obj

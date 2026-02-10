@@ -3,6 +3,7 @@ import numpy as np
 import time
 from ultralytics import YOLO
 from activity_recognition import ActivityRecognizer
+from alert_manager import AlertManager
 
 def main():
     # 1. Initialize Models
@@ -12,6 +13,9 @@ def main():
     # "yolov8n.pt" is small and fast.
     det_model = YOLO("yolov8n.pt") 
     
+    # Initialize Alert Manager
+    alert_manager = AlertManager()
+
     # 2. Initialize Webcam
     cap = cv2.VideoCapture(0)
     
@@ -20,7 +24,25 @@ def main():
     frame_height = int(cap.get(4))
     recognizer = ActivityRecognizer(frame_width, frame_height)
 
+    # --- FLASK DASHBOARD THREAD ---
+    import threading
+    from dashboard.app import app
+    from shared_state import frame_state
+    
+    def run_dashboard():
+        try:
+            print("Starting Dashboard on http://127.0.0.1:5000")
+            # Disable reloader to avoid main thread mess in this setup
+            app.run(host='0.0.0.0', port=5000, debug=False, use_reloader=False) 
+        except Exception as e:
+            print(f"Dashboard Error: {e}")
+
+    # Start Dashboard in a daemon thread
+    dash_thread = threading.Thread(target=run_dashboard, daemon=True)
+    dash_thread.start()
+    
     print("Starting Advanced Multi-Person HAR System...")
+    print("Dashboard available at: http://127.0.0.1:5000 (Login: admin/admin123)")
     print("Press 'q' to quit.")
     
     # Counter for Frame Skipping (Object Detection is heavy)
@@ -45,9 +67,13 @@ def main():
             det_results = det_model.track(frame, persist=True, verbose=False, conf=0.4) 
             last_det_results = det_results[0]
         
-        # --- 3. GLOBAL ANOMALY CHECK ---
+        # --- 3. GLOBAL ANOMALIES ---
         # Check for Panic, Weapons, Bags using latest object data
         global_alerts = recognizer.process_global_anomalies(last_det_results)
+        
+        # Trigger Alerts for Global Anomalies
+        for alert_obj in global_alerts:
+             alert_manager.trigger(alert_obj)
 
         # --- VISUALIZATION ---
         annotated_frame = frame.copy() 
@@ -57,16 +83,19 @@ def main():
         
         # Draw Objects if any dangerous ones found (simplified viz)
         if last_det_results:
-             # Manually draw boxes for weapons/bags if needed or just rely on global alerts
              pass
 
         # Draw Global Alerts
         y_alert = 40
-        for alert in global_alerts:
-             color = (0, 0, 255) # Red
-             if "SUSPICIOUS" in alert: color = (0, 255, 255) # Yellow
+        for alert_obj in global_alerts:
+             msg = alert_obj['msg']
+             score = alert_obj['score']
              
-             cv2.putText(annotated_frame, alert, (10, y_alert), 
+             color = (0, 0, 255) # Red
+             if score < 80: color = (0, 140, 255) # Orange
+             if score < 50: color = (0, 255, 255) # Yellow
+             
+             cv2.putText(annotated_frame, f"{msg} ({score})", (10, y_alert), 
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
              y_alert += 35
 
@@ -81,7 +110,11 @@ def main():
                  box = boxes[i]
                  
                  # Run Logic
-                 status, color = recognizer.process_person(person_id, kps)
+                 status, color, risk_obj = recognizer.process_person(person_id, kps)
+                 
+                 # Trigger Alerts for Personal Anomalies
+                 if risk_obj:
+                      alert_manager.trigger(risk_obj)
                  
                  # Draw Status
                  x1, y1, x2, y2 = map(int, box)
@@ -95,6 +128,9 @@ def main():
                       if elapsed > 1.0:
                            cv2.putText(annotated_frame, f"Static: {elapsed:.1f}s", (x1, y1 - 30), 
                                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
+
+        # --- UPDATE SHARED FRAME FOR DASHBOARD ---
+        frame_state.update_frame(annotated_frame)
 
         cv2.imshow('Advanced HAR System', annotated_frame)
 
